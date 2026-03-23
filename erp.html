@@ -1,0 +1,417 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from 'firebase/auth';
+import { getFirestore, collection, doc, setDoc, onSnapshot, addDoc, updateDoc, deleteDoc, writeBatch } from 'firebase/firestore';
+import { Plus, Upload, Search, Edit2, Trash2, Database, Loader2, AlertCircle, CloudDownload, RefreshCw, ArrowUpDown, ArrowUp, ArrowDown, RotateCcw, Smartphone } from 'lucide-react';
+
+// --- Firebase 配置 ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'haddad-f26-erp';
+
+// Dropbox 直連網址
+const CLOUD_CSV_URL = "https://www.dropbox.com/scl/fi/fzyw7eyqtq7zmzlbdb9qj/Haddad-F26-Projection-Dummy.csv?rlkey=nwqqpz9o8f6b3bj4vhysbnif9&st=qyoswiyq&dl=1";
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [data, setData] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [editingIndex, setEditingIndex] = useState(null);
+  const [formData, setFormData] = useState({
+    VN: '', PO: '', Division: '', Maker: '', Style: '', PDM: '', Description: '', Color: '', Qty: 0, PP: '', fty: ''
+  });
+  const [toast, setToast] = useState({ show: false, message: '', color: 'bg-slate-800' });
+  const [sortConfig, setSortConfig] = useState({ key: null, direction: 'asc' });
+  const [columnFilters, setColumnFilters] = useState({});
+
+  const papaRef = useRef(null);
+
+  // --- PWA 設定與初始化 ---
+  useEffect(() => {
+    // 1. 動態注入 PWA Meta 標籤與 Manifest
+    const manifest = {
+      "short_name": "F26 ERP",
+      "name": "Haddad F26 Inventory System",
+      "icons": [
+        {
+          "src": "https://cdn-icons-png.flaticon.com/512/2622/2622152.png",
+          "sizes": "512x512",
+          "type": "image/png",
+          "purpose": "any maskable"
+        }
+      ],
+      "start_url": ".",
+      "display": "standalone",
+      "theme_color": "#4f46e5",
+      "background_color": "#f1f5f9"
+    };
+    
+    const stringManifest = JSON.stringify(manifest);
+    const blob = new Blob([stringManifest], {type: 'application/json'});
+    const manifestURL = URL.createObjectURL(blob);
+    
+    let link = document.querySelector('link[rel="manifest"]');
+    if (!link) {
+      link = document.createElement('link');
+      link.rel = 'manifest';
+      document.head.appendChild(link);
+    }
+    link.href = manifestURL;
+
+    // iOS PWA 支援標籤
+    const metaAppTitle = document.createElement('meta');
+    metaAppTitle.name = "apple-mobile-web-app-title";
+    metaAppTitle.content = "F26 ERP";
+    document.head.appendChild(metaAppTitle);
+
+    const metaWebApp = document.createElement('meta');
+    metaWebApp.name = "apple-mobile-web-app-capable";
+    metaWebApp.content = "yes";
+    document.head.appendChild(metaWebApp);
+
+    // 2. 註冊簡易 Service Worker (PWA 必備)
+    if ('serviceWorker' in navigator) {
+      const swCode = `
+        self.addEventListener('fetch', function(event) {
+          // 簡易通透模式，確保 PWA 安裝檢查通過
+        });
+      `;
+      const swBlob = new Blob([swCode], {type: 'application/javascript'});
+      const swURL = URL.createObjectURL(swBlob);
+      navigator.serviceWorker.register(swURL).catch(err => console.log("SW Register Error", err));
+    }
+
+    // 3. 載入 PapaParse
+    const script = document.createElement('script');
+    script.src = 'https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.3.2/papaparse.min.js';
+    script.async = true;
+    script.onload = () => { papaRef.current = window.Papa; };
+    document.head.appendChild(script);
+
+    // 4. Firebase Auth
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (error) {
+        console.error("Auth Error:", error);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, setUser);
+    return () => unsubscribe();
+  }, []);
+
+  // 監聽 Firestore
+  useEffect(() => {
+    if (!user) return;
+    const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'inventory');
+    const unsubscribe = onSnapshot(colRef, 
+      (snapshot) => {
+        const items = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+        setData(items);
+        setLoading(false);
+      }, 
+      (error) => {
+        showToast("雲端同步失敗", "bg-red-600");
+        setLoading(false);
+      }
+    );
+    return () => unsubscribe();
+  }, [user]);
+
+  const showToast = (message, color = 'bg-slate-800') => {
+    setToast({ show: true, message, color });
+    setTimeout(() => setToast(prev => ({ ...prev, show: false })), 3000);
+  };
+
+  const handleReset = () => {
+    setSearchTerm('');
+    setColumnFilters({});
+    setSortConfig({ key: null, direction: 'asc' });
+    showToast("已重置所有篩選條件", "bg-slate-600");
+  };
+
+  // 雲端抓取與直連轉換
+  const fetchAndSyncFromCloud = async () => {
+    if (!user || !papaRef.current) return;
+    setLoading(true);
+    const directUrl = CLOUD_CSV_URL.replace("www.dropbox.com", "dl.dropboxusercontent.com");
+    try {
+      const response = await fetch(directUrl);
+      if (!response.ok) throw new Error("Network Error");
+      const csvText = await response.text();
+      papaRef.current.parse(csvText, {
+        header: true,
+        dynamicTyping: true,
+        skipEmptyLines: true,
+        complete: async (results) => {
+          if (results.data && results.data.length > 0) await uploadToFirestore(results.data);
+          else setLoading(false);
+        }
+      });
+    } catch (error) {
+      showToast("連線失敗，請嘗試本地上傳", "bg-red-600");
+      setLoading(false);
+    }
+  };
+
+  const handleLocalUpload = (event) => {
+    const file = event.target.files[0];
+    if (!file || !papaRef.current) return;
+    setLoading(true);
+    papaRef.current.parse(file, {
+      header: true, dynamicTyping: true, skipEmptyLines: true,
+      complete: (results) => uploadToFirestore(results.data)
+    });
+  };
+
+  const uploadToFirestore = async (csvData) => {
+    try {
+      const batch = writeBatch(db);
+      const cleanData = csvData.filter(item => item.VN || item.PO || item.Style);
+      cleanData.forEach((item) => {
+        const newDocRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'inventory'));
+        batch.set(newDocRef, {
+          VN: String(item.VN || ''),
+          PO: String(item.PO || ''),
+          Division: String(item.Division || ''),
+          Maker: String(item.Maker || ''),
+          Style: String(item.Style || ''),
+          PDM: String(item.PDM || ''),
+          Description: String(item.Description || ''),
+          Color: String(item.Color || ''),
+          Qty: parseInt(item.Qty || 0),
+          PP: String(item.PP || ''),
+          fty: String(item.fty || ''),
+          updatedAt: new Date().toISOString()
+        });
+      });
+      await batch.commit();
+      showToast(`同步成功: ${cleanData.length} 筆`);
+    } catch (error) { showToast("寫入失敗", "bg-red-600"); }
+    finally { setLoading(false); }
+  };
+
+  const handleSave = async (e) => {
+    e.preventDefault();
+    try {
+      const path = ['artifacts', appId, 'public', 'data', 'inventory'];
+      if (editingIndex !== null) {
+        await updateDoc(doc(db, ...path, data[editingIndex].id), { ...formData, updatedAt: new Date().toISOString() });
+      } else {
+        await addDoc(collection(db, ...path), { ...formData, updatedAt: new Date().toISOString() });
+      }
+      setIsModalOpen(false);
+      showToast("儲存完成");
+    } catch (err) { showToast("儲存出錯", "bg-red-600"); }
+  };
+
+  const handleDelete = async (id) => {
+    if (!confirm("確定刪除？")) return;
+    await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'inventory', id));
+    showToast("已刪除");
+  };
+
+  const requestSort = (key) => {
+    let direction = 'asc';
+    if (sortConfig.key === key && sortConfig.direction === 'asc') direction = 'desc';
+    setSortConfig({ key, direction });
+  };
+
+  const getSortIcon = (key) => {
+    if (sortConfig.key !== key) return <ArrowUpDown size={12} className="opacity-20" />;
+    return sortConfig.direction === 'asc' ? <ArrowUp size={12} className="text-indigo-600" /> : <ArrowDown size={12} className="text-indigo-600" />;
+  };
+
+  // 篩選與排序邏輯
+  let processedData = data.filter(item => {
+    if (searchTerm && !Object.values(item).some(v => String(v).toLowerCase().includes(searchTerm.toLowerCase()))) return false;
+    for (const key in columnFilters) {
+      if (columnFilters[key] && !String(item[key] || '').toLowerCase().includes(columnFilters[key].toLowerCase())) return false;
+    }
+    return true;
+  });
+
+  if (sortConfig.key) {
+    processedData.sort((a, b) => {
+      let v1 = a[sortConfig.key], v2 = b[sortConfig.key];
+      if (sortConfig.key === 'Qty') { v1 = parseInt(v1)||0; v2 = parseInt(v2)||0; }
+      else { v1 = String(v1||'').toLowerCase(); v2 = String(v2||'').toLowerCase(); }
+      return sortConfig.direction === 'asc' ? (v1 < v2 ? -1 : 1) : (v1 > v2 ? -1 : 1);
+    });
+  }
+
+  return (
+    <div className="min-h-screen bg-[#F1F5F9] font-sans text-slate-700">
+      <div className="max-w-[1600px] mx-auto p-4 pb-24 md:pb-4">
+        
+        {/* 精簡標題列 */}
+        <header className="flex items-center justify-between mb-4 bg-white p-4 rounded-2xl shadow-sm border border-slate-200">
+          <div className="flex items-center gap-3">
+            <div className="p-2 bg-indigo-600 rounded-lg shadow-lg rotate-2">
+              <Database className="text-white" size={18} />
+            </div>
+            <div>
+              <h1 className="text-xl font-black text-slate-900 tracking-tight leading-none">Haddad F26 <span className="text-indigo-600">ERP</span></h1>
+              <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest flex items-center gap-1 mt-1">
+                <Smartphone size={10} /> PWA App Ready
+              </span>
+            </div>
+          </div>
+          
+          <div className="flex gap-2">
+            <button onClick={fetchAndSyncFromCloud} className="bg-emerald-500 hover:bg-emerald-600 text-white px-4 py-2 rounded-xl text-xs font-bold shadow-sm flex items-center gap-1.5 transition-all active:scale-95">
+              <CloudDownload size={14} className="hidden sm:inline" /> 雲端同步
+            </button>
+            <button onClick={() => { setEditingIndex(null); setFormData({VN:'',PO:'',Division:'',Maker:'',Style:'',PDM:'',Description:'',Color:'',Qty:0,PP:'',fty:''}); setIsModalOpen(true); }} className="bg-slate-900 hover:bg-black text-white px-4 py-2 rounded-xl text-xs font-bold shadow-sm flex items-center gap-1.5 transition-all">
+              <Plus size={14} /> 新增
+            </button>
+          </div>
+        </header>
+
+        {/* 搜尋區 */}
+        <div className="flex flex-wrap items-center gap-4 mb-4">
+          <div className="flex-1 min-w-[280px] relative group">
+            <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400 group-focus-within:text-indigo-500 transition-colors" size={16} />
+            <input 
+              type="text" 
+              placeholder="快速搜尋關鍵字..."
+              className="w-full pl-11 pr-4 py-3 bg-white rounded-xl border border-slate-200 focus:border-indigo-500 focus:ring-4 ring-indigo-500/5 outline-none transition-all text-sm font-medium"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+            />
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button onClick={handleReset} className="p-3 bg-white border border-slate-200 rounded-xl hover:bg-slate-50 text-slate-500 shadow-sm"><RotateCcw size={16} /></button>
+            <div className="bg-white border border-slate-200 rounded-xl px-4 py-2 flex items-center gap-3 shadow-sm text-xs">
+              <span className="font-black text-slate-400">總項: <span className="text-slate-800">{data.length}</span></span>
+              <div className="w-[1px] h-4 bg-slate-200"></div>
+              <span className="font-black text-indigo-500">庫存: <span className="text-indigo-600">{processedData.reduce((s,i)=>s+(parseInt(i.Qty)||0),0).toLocaleString()}</span></span>
+            </div>
+          </div>
+        </div>
+
+        {/* 表格 */}
+        <div className="bg-white rounded-2xl shadow-xl shadow-slate-200/50 border border-slate-200 overflow-hidden relative">
+          {loading && (
+            <div className="absolute inset-0 bg-white/70 backdrop-blur-[1px] z-30 flex flex-col items-center justify-center">
+              <RefreshCw className="animate-spin text-indigo-600 mb-2" size={32} />
+              <p className="text-xs font-bold text-slate-500">同步數據中...</p>
+            </div>
+          )}
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse whitespace-nowrap table-fixed">
+              <thead className="sticky top-0 z-20 bg-slate-50 border-b border-slate-200">
+                <tr className="text-[10px] font-black text-slate-500 uppercase">
+                  <th className="w-28 px-3 py-3 cursor-pointer" onClick={() => requestSort('VN')}>VN/FTY {getSortIcon('VN')}</th>
+                  <th className="w-44 px-3 py-3 cursor-pointer" onClick={() => requestSort('PO')}>PO/Div {getSortIcon('PO')}</th>
+                  <th className="w-32 px-3 py-3 cursor-pointer" onClick={() => requestSort('Style')}>Style {getSortIcon('Style')}</th>
+                  <th className="px-3 py-3 cursor-pointer" onClick={() => requestSort('PDM')}>PDM/Desc {getSortIcon('PDM')}</th>
+                  <th className="w-28 px-3 py-3 text-right cursor-pointer" onClick={() => requestSort('Qty')}>Qty/PP {getSortIcon('Qty')}</th>
+                  <th className="w-16 px-3 py-3 text-center">操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-xs">
+                {processedData.map((item, idx) => (
+                  <tr key={item.id} className="hover:bg-indigo-50/20 group">
+                    <td className="px-3 py-2.5">
+                      <div className="flex flex-col">
+                        <span className="text-slate-900 font-bold">{item.VN}</span>
+                        <span className="text-[10px] text-slate-400">{item.fty || '-'}</span>
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5">
+                      <div className="flex flex-col truncate">
+                        <span className="text-slate-700 font-semibold truncate">{item.PO}</span>
+                        <span className="text-[9px] text-indigo-500 font-black uppercase tracking-tight">{item.Division}</span>
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5 font-bold text-slate-900">{item.Style}</td>
+                    <td className="px-3 py-2.5">
+                      <div className="flex flex-col truncate">
+                        <span className="text-slate-700 truncate">{item.PDM || '-'}</span>
+                        <span className="text-[9px] text-slate-400 truncate italic">{item.Description}</span>
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5 text-right">
+                      <div className="flex flex-col items-end">
+                        <span className="font-mono font-bold text-slate-900">{(item.Qty || 0).toLocaleString()}</span>
+                        <span className="text-[10px] text-indigo-500 font-bold">{item.PP || '-'}</span>
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5">
+                      <div className="flex justify-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                        <button onClick={() => { setEditingIndex(idx); setFormData(item); setIsModalOpen(true); }} className="p-1 hover:text-indigo-600"><Edit2 size={13} /></button>
+                        <button onClick={() => handleDelete(item.id)} className="p-1 hover:text-red-600"><Trash2 size={13} /></button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* 底部導覽列 (僅手機顯示) */}
+      <div className="fixed bottom-0 left-0 right-0 bg-white border-t border-slate-200 p-2 flex justify-around md:hidden z-40">
+        <button onClick={fetchAndSyncFromCloud} className="flex flex-col items-center gap-1 text-emerald-500 p-2">
+          <CloudDownload size={20} />
+          <span className="text-[9px] font-bold">同步數據</span>
+        </button>
+        <button onClick={() => { setEditingIndex(null); setIsModalOpen(true); }} className="flex flex-col items-center gap-1 text-slate-900 p-2">
+          <Plus size={20} />
+          <span className="text-[9px] font-bold">新增資料</span>
+        </button>
+        <button onClick={handleReset} className="flex flex-col items-center gap-1 text-slate-400 p-2">
+          <RotateCcw size={20} />
+          <span className="text-[9px] font-bold">重置</span>
+        </button>
+      </div>
+
+      {/* 彈窗 */}
+      {isModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm overflow-y-auto">
+          <div className="bg-white w-full max-w-lg rounded-3xl shadow-2xl my-auto">
+            <form onSubmit={handleSave} className="p-6">
+              <h2 className="text-xl font-black text-slate-900 mb-6 flex items-center gap-2">
+                <Edit2 size={18} className="text-indigo-600" />
+                {editingIndex !== null ? '編輯項目' : '新增項目'}
+              </h2>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1"><label className="text-[10px] font-bold text-slate-400 uppercase">VN</label><input className="w-full p-3 bg-slate-50 rounded-xl outline-none focus:ring-2 ring-indigo-500 font-bold" value={formData.VN} onChange={e=>setFormData({...formData, VN: e.target.value})} /></div>
+                <div className="space-y-1"><label className="text-[10px] font-bold text-slate-400 uppercase">FTY</label><input className="w-full p-3 bg-slate-50 rounded-xl outline-none focus:ring-2 ring-indigo-500 font-bold" value={formData.fty} onChange={e=>setFormData({...formData, fty: e.target.value})} /></div>
+                <div className="col-span-2 space-y-1"><label className="text-[10px] font-bold text-slate-400 uppercase">PO</label><input className="w-full p-3 bg-slate-50 rounded-xl outline-none focus:ring-2 ring-indigo-500 font-bold" value={formData.PO} onChange={e=>setFormData({...formData, PO: e.target.value})} /></div>
+                <div className="space-y-1"><label className="text-[10px] font-bold text-slate-400 uppercase">Style</label><input className="w-full p-3 bg-slate-50 rounded-xl outline-none focus:ring-2 ring-indigo-500 font-bold text-indigo-600" value={formData.Style} onChange={e=>setFormData({...formData, Style: e.target.value})} /></div>
+                <div className="space-y-1"><label className="text-[10px] font-bold text-slate-400 uppercase">Color</label><input className="w-full p-3 bg-slate-50 rounded-xl outline-none focus:ring-2 ring-indigo-500 font-bold" value={formData.Color} onChange={e=>setFormData({...formData, Color: e.target.value})} /></div>
+                <div className="space-y-1"><label className="text-[10px] font-bold text-slate-400 uppercase">Qty</label><input type="number" className="w-full p-3 bg-slate-50 rounded-xl outline-none focus:ring-2 ring-indigo-500 font-bold font-mono" value={formData.Qty} onChange={e=>setFormData({...formData, Qty: parseInt(e.target.value)})} /></div>
+                <div className="space-y-1"><label className="text-[10px] font-bold text-slate-400 uppercase">PP</label><input className="w-full p-3 bg-slate-50 rounded-xl outline-none focus:ring-2 ring-indigo-500 font-bold" value={formData.PP} onChange={e=>setFormData({...formData, PP: e.target.value})} /></div>
+              </div>
+              <div className="flex justify-end gap-3 mt-8">
+                <button type="button" onClick={()=>setIsModalOpen(false)} className="px-4 py-2 text-slate-400 font-bold">取消</button>
+                <button type="submit" className="px-8 py-3 bg-slate-900 text-white font-bold rounded-xl shadow-lg">儲存</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {toast.show && (
+        <div className={`fixed top-6 left-1/2 -translate-x-1/2 ${toast.color} text-white px-6 py-3 rounded-2xl shadow-xl flex items-center gap-2 animate-in slide-in-from-top-5 z-[100]`}>
+          <AlertCircle size={16} />
+          <span className="text-xs font-bold">{toast.message}</span>
+        </div>
+      )}
+    </div>
+  );
+}
